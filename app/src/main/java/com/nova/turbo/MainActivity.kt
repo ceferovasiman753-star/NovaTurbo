@@ -27,6 +27,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var tvRootStatus: TextView
     private lateinit var tvCpuMonitor: TextView
+    private lateinit var tvGpuMonitor: TextView
     private lateinit var tvDensity: TextView
     private lateinit var tvLog: TextView
 
@@ -39,11 +40,15 @@ class MainActivity : AppCompatActivity() {
 
         tvRootStatus = findViewById(R.id.tvRootStatus)
         tvCpuMonitor = findViewById(R.id.tvCpuMonitor)
+        tvGpuMonitor = findViewById(R.id.tvGpuMonitor)
         tvDensity = findViewById(R.id.tvDensity)
         tvLog = findViewById(R.id.tvLog)
 
         findViewById<Button>(R.id.btnBoostCpu).setOnClickListener { boostCpu() }
         findViewById<Button>(R.id.btnRestoreCpu).setOnClickListener { restoreCpu() }
+        findViewById<Button>(R.id.btnCpuAvailFreqs).setOnClickListener { showAvailableCpuFreqs() }
+        findViewById<Button>(R.id.btnGpuBoost).setOnClickListener { boostGpu() }
+        findViewById<Button>(R.id.btnGpuRestore).setOnClickListener { restoreGpu() }
         findViewById<Button>(R.id.btnIconPlus).setOnClickListener { changeDensity(1.1) }
         findViewById<Button>(R.id.btnIconMinus).setOnClickListener { changeDensity(0.9) }
         findViewById<Button>(R.id.btnIconReset).setOnClickListener { resetDensity() }
@@ -54,6 +59,7 @@ class MainActivity : AppCompatActivity() {
         checkRoot()
         refreshDensity()
         startCpuMonitor()
+        startGpuMonitor()
     }
 
     override fun onDestroy() {
@@ -176,6 +182,127 @@ class MainActivity : AppCompatActivity() {
                     }
                     runOnUiThread {
                         tvCpuMonitor.text = if (sb.isBlank()) "Нет доступа к частотам ядер" else sb.toString()
+                    }
+                }.start()
+                handler.postDelayed(this, 1500)
+            }
+        }
+        handler.post(runnable)
+    }
+
+    /**
+     * Читает scaling_available_frequencies реального кернела и показывает,
+     * что физически есть — честно, без выдумывания цифр. Если среди них
+     * нет нужного значения (например 1900000 для 1.9 ГГц) — кернел его
+     * просто не поддерживает без пересборки (см. speed-bin ограничение).
+     */
+    private fun showAvailableCpuFreqs() {
+        log("Читаю реальные доступные частоты из кернела...")
+        Thread {
+            val sb = StringBuilder()
+            val paths = listOf(
+                "/sys/devices/system/cpu/cpufreq/policy0/scaling_available_frequencies",
+                "/sys/devices/system/cpu/cpufreq/policy4/scaling_available_frequencies",
+                "/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_frequencies",
+                "/sys/devices/system/cpu/cpu4/cpufreq/scaling_available_frequencies"
+            )
+            var found = false
+            for (p in paths) {
+                val raw = RootShell.execPlain("cat $p 2>/dev/null")
+                if (raw.isBlank()) continue
+                found = true
+                val mhz = raw.trim().split(Regex("\\s+"))
+                    .mapNotNull { it.toLongOrNull() }
+                    .sorted()
+                    .joinToString(", ") { "${it / 1000} МГц" }
+                sb.append("$p:\n$mhz\n\n")
+            }
+            if (!found) {
+                sb.append(
+                    "Кернел не предоставляет список доступных частот через " +
+                        "scaling_available_frequencies (некоторые драйверы его не " +
+                        "выставляют). Единственная гарантированная точка — " +
+                        "cpuinfo_max_freq, которую уже использует кнопка " +
+                        "«Снять ограничение частоты»."
+                )
+            } else {
+                sb.append("Если 1900 МГц нет в списке — кернел физически не " +
+                    "скомпилирован с этой ступенью (ваш чип привязан к speed bin 3, " +
+                    "максимум 1800/1600 МГц), и приложение не может это обойти.")
+            }
+            log(sb.toString())
+        }.start()
+    }
+
+    // ---------- GPU (Adreno) ----------
+
+    private val gpuDevfreqPath = "/sys/class/kgsl/kgsl-3d0/devfreq"
+
+    private fun boostGpu() {
+        log("Проверяю доступные частоты GPU и снимаю ограничение...")
+        Thread {
+            val avail = RootShell.execPlain("cat $gpuDevfreqPath/available_frequencies 2>/dev/null")
+            if (avail.isBlank()) {
+                log("Не нашёл $gpuDevfreqPath/available_frequencies — на этом кернеле " +
+                    "интерфейс GPU devfreq может называться иначе, буст невозможен " +
+                    "без уточнения пути.")
+                return@Thread
+            }
+            val max = avail.trim().split(Regex("\\s+"))
+                .mapNotNull { it.toLongOrNull() }
+                .maxOrNull()
+            if (max == null) {
+                log("Не удалось распознать частоты GPU: $avail")
+                return@Thread
+            }
+            val (ok, out) = RootShell.exec(
+                "echo $max > $gpuDevfreqPath/max_freq 2>/dev/null; " +
+                    "echo $max > $gpuDevfreqPath/min_freq 2>/dev/null; " +
+                    "echo performance > $gpuDevfreqPath/governor 2>/dev/null; echo DONE"
+            )
+            log(
+                if (ok) "GPU закреплён на максимуме из реально доступных частот: ${max / 1_000_000} МГц\n" +
+                    "(доступные значения: ${avail.trim()})"
+                else "Не удалось применить: $out"
+            )
+        }.start()
+    }
+
+    private fun restoreGpu() {
+        log("Возвращаю штатный governor GPU...")
+        Thread {
+            // Снимаем жёсткую фиксацию min_freq, возвращаем динамический governor.
+            val minAvail = RootShell.execPlain("cat $gpuDevfreqPath/available_frequencies 2>/dev/null")
+                .trim().split(Regex("\\s+")).mapNotNull { it.toLongOrNull() }.minOrNull()
+            if (minAvail != null) {
+                RootShell.exec("echo $minAvail > $gpuDevfreqPath/min_freq 2>/dev/null")
+            }
+            val governors = listOf("msm-adreno-tz", "simple_ondemand", "ondemand")
+            var applied = false
+            for (g in governors) {
+                val (ok, _) = RootShell.exec("echo $g > $gpuDevfreqPath/governor 2>/dev/null")
+                if (ok) { applied = true; break }
+            }
+            log(if (applied) "GPU governor возвращён к динамическому" else "Не удалось вернуть governor GPU")
+        }.start()
+    }
+
+    private fun startGpuMonitor() {
+        val runnable = object : Runnable {
+            override fun run() {
+                if (!monitoring) return
+                Thread {
+                    val curHz = RootShell.execPlain("cat $gpuDevfreqPath/cur_freq 2>/dev/null").toLongOrNull()
+                    val busy = RootShell.execPlain("cat /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage 2>/dev/null")
+                    val sb = StringBuilder()
+                    if (curHz != null) {
+                        sb.append("GPU: ${curHz / 1_000_000} МГц\n")
+                    }
+                    if (busy.isNotBlank()) {
+                        sb.append("Загрузка GPU: $busy")
+                    }
+                    runOnUiThread {
+                        tvGpuMonitor.text = if (sb.isBlank()) "Нет доступа к частоте GPU (devfreq)" else sb.toString()
                     }
                 }.start()
                 handler.postDelayed(this, 1500)
