@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.view.Choreographer
 import android.widget.Button
 import android.widget.TextView
 import android.widget.Toast
@@ -29,10 +30,32 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvCpuMonitor: TextView
     private lateinit var tvGpuMonitor: TextView
     private lateinit var tvDensity: TextView
+    private lateinit var tvDisplayMonitor: TextView
     private lateinit var tvLog: TextView
 
     private val handler = Handler(Looper.getMainLooper())
     private var monitoring = true
+
+    // ---------- FPS / Hz честный счётчик (через Choreographer, без root) ----------
+    private var frameCount = 0
+    private var lastFpsTime = 0L
+    private val frameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            frameCount++
+            val now = System.currentTimeMillis()
+            if (now - lastFpsTime >= 1000) {
+                val fps = frameCount
+                frameCount = 0
+                lastFpsTime = now
+                val hz = windowManager.defaultDisplay.refreshRate
+                runOnUiThread {
+                    tvDisplayMonitor.text = "Частота обновления экрана: ${"%.0f".format(hz)} Гц\n" +
+                        "Реальный FPS (этот экран приложения): $fps"
+                }
+            }
+            if (monitoring) Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -42,6 +65,7 @@ class MainActivity : AppCompatActivity() {
         tvCpuMonitor = findViewById(R.id.tvCpuMonitor)
         tvGpuMonitor = findViewById(R.id.tvGpuMonitor)
         tvDensity = findViewById(R.id.tvDensity)
+        tvDisplayMonitor = findViewById(R.id.tvDisplayMonitor)
         tvLog = findViewById(R.id.tvLog)
 
         findViewById<Button>(R.id.btnBoostCpu).setOnClickListener { boostCpu() }
@@ -49,6 +73,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnCpuAvailFreqs).setOnClickListener { showAvailableCpuFreqs() }
         findViewById<Button>(R.id.btnGpuBoost).setOnClickListener { boostGpu() }
         findViewById<Button>(R.id.btnGpuRestore).setOnClickListener { restoreGpu() }
+        findViewById<Button>(R.id.btnBoostRefresh).setOnClickListener { tryBoostRefreshRate() }
         findViewById<Button>(R.id.btnIconPlus).setOnClickListener { changeDensity(1.1) }
         findViewById<Button>(R.id.btnIconMinus).setOnClickListener { changeDensity(0.9) }
         findViewById<Button>(R.id.btnIconReset).setOnClickListener { resetDensity() }
@@ -60,11 +85,43 @@ class MainActivity : AppCompatActivity() {
         refreshDensity()
         startCpuMonitor()
         startGpuMonitor()
+        lastFpsTime = System.currentTimeMillis()
+        Choreographer.getInstance().postFrameCallback(frameCallback)
     }
 
     override fun onDestroy() {
         super.onDestroy()
         monitoring = false
+    }
+
+    /**
+     * Честная попытка: пишем системную настройку и проверяем через
+     * Display.getRefreshRate(), реально ли что-то изменилось. На этом
+     * телефоне экран — IPS LCD с фиксированными 60 Гц без аппаратной
+     * поддержки других частот, так что скорее всего ничего не изменится —
+     * и приложение прямо это покажет, а не притворится, что сработало.
+     */
+    private fun tryBoostRefreshRate() {
+        log("Пробую поднять Гц экрана...")
+        Thread {
+            RootShell.exec("settings put system peak_refresh_rate 90")
+            RootShell.exec("settings put system min_refresh_rate 90")
+            Thread.sleep(400)
+            runOnUiThread {
+                val now = windowManager.defaultDisplay.refreshRate
+                log(
+                    if (now > 61f) {
+                        "Частота обновления реально выросла: ${"%.0f".format(now)} Гц"
+                    } else {
+                        "Сейчас всё ещё ${"%.0f".format(now)} Гц. На этом экране (IPS LCD, " +
+                            "заводская частота 60 Гц) нет электроники для вывода другой " +
+                            "частоты обновления — настройка применилась программно, но " +
+                            "панель физически не может сканировать быстрее. Это ограничение " +
+                            "железа экрана, не софта, и обойти его нельзя."
+                    }
+                )
+            }
+        }.start()
     }
 
     // ---------- Root shell helper ----------
@@ -168,12 +225,32 @@ class MainActivity : AppCompatActivity() {
                         sb.append("CPU$core: ${mhz} MHz\n")
                         core++
                     }
-                    val temp = RootShell.read(
-                        "for z in /sys/class/thermal/thermal_zone*/temp; do cat \$z 2>/dev/null; done | sort -n | tail -1"
-                    ).toLongOrNull()
-                    if (temp != null) {
-                        val c = if (temp > 1000) temp / 1000.0 else temp.toDouble()
-                        sb.append("Темп. (макс. зона): ${"%.1f".format(c)}°C")
+                    // Берём только зоны с именем, похожим на реальный температурный
+                    // датчик CPU (tsens/cpu), а не "максимум среди всех зон" —
+                    // среди термозон попадаются и не-температурные (например,
+                    // оценка мощности), которые давали ложно большие цифры.
+                    val zonesRaw = RootShell.read(
+                        "for z in /sys/class/thermal/thermal_zone*; do " +
+                            "t=\$(cat \$z/type 2>/dev/null); v=\$(cat \$z/temp 2>/dev/null); " +
+                            "echo \"\$t:\$v\"; done"
+                    )
+                    val candidates = zonesRaw.lines()
+                        .mapNotNull { line ->
+                            val parts = line.split(":")
+                            if (parts.size != 2) return@mapNotNull null
+                            val type = parts[0].lowercase()
+                            val value = parts[1].trim().toLongOrNull() ?: return@mapNotNull null
+                            if (type.contains("cpu") || type.contains("tsens") || type.contains("apc")) {
+                                type to value
+                            } else null
+                        }
+                    val best = candidates.maxByOrNull { it.second }
+                    if (best != null) {
+                        val raw = best.second
+                        val c = if (raw > 1000) raw / 1000.0 else raw.toDouble()
+                        sb.append("Темп. CPU (${best.first}): ${"%.1f".format(c)}°C")
+                    } else if (zonesRaw.isNotBlank()) {
+                        sb.append("Не нашёл зону с именем cpu/tsens среди термодатчиков")
                     }
                     runOnUiThread {
                         tvCpuMonitor.text = if (sb.isBlank()) "Нет доступа к частотам ядер" else sb.toString()
@@ -275,16 +352,31 @@ class MainActivity : AppCompatActivity() {
                 log("Не удалось распознать частоты GPU: $avail")
                 return@Thread
             }
-            val (ok, out) = RootShell.exec(
-                "echo $max > $gpuDevfreqPath/max_freq 2>/dev/null; " +
-                    "echo $max > $gpuDevfreqPath/min_freq 2>/dev/null; " +
-                    "echo performance > $gpuDevfreqPath/governor 2>/dev/null; echo DONE"
+            val kgslBase = gpuDevfreqPath.removeSuffix("/devfreq")
+            // Пишем и в новый интерфейс (devfreq), и в старый (pwrlevel/gpuclk) —
+            // на кернелах 4.19 для SDM660 иногда авторитетен именно старый.
+            val (_, out) = RootShell.exec(
+                "echo $max > $gpuDevfreqPath/max_freq 2>&1; " +
+                    "echo $max > $gpuDevfreqPath/min_freq 2>&1; " +
+                    "echo performance > $gpuDevfreqPath/governor 2>&1; " +
+                    "echo 0 > $kgslBase/max_pwrlevel 2>&1; " +
+                    "echo 0 > $kgslBase/min_pwrlevel 2>&1; " +
+                    "echo $max > $kgslBase/gpuclk 2>&1; echo APPLIED"
             )
-            log(
-                if (ok) "GPU закреплён на максимуме из реально доступных частот: ${max / 1_000_000} МГц\n" +
-                    "(доступные значения: ${avail.trim()})"
-                else "Не удалось применить: $out"
-            )
+            Thread.sleep(300)
+            val newCur = RootShell.read("cat $gpuDevfreqPath/cur_freq 2>/dev/null").toLongOrNull()
+            val sb = StringBuilder()
+            sb.append("Запрошенный максимум: ${max / 1_000_000} МГц\n")
+            if (newCur != null) sb.append("Факт. частота сейчас: ${newCur / 1_000_000} МГц\n")
+            if (newCur != null && newCur >= max) {
+                sb.append("Готово — зафиксировано на максимуме ✅")
+            } else {
+                sb.append("Частота не поднялась. Вывод команд (что реально написалось/отказало):\n$out")
+            }
+            log(sb.toString())
+            if (newCur != null) {
+                runOnUiThread { tvGpuMonitor.text = "GPU: ${newCur / 1_000_000} МГц (только что обновлено)" }
+            }
         }.start()
     }
 

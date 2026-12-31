@@ -113,6 +113,36 @@
             android:layout_marginTop="8dp"
             android:text="Вернуть штатный governor GPU" />
 
+        <!-- Display refresh rate -->
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="28dp"
+            android:text="Экран"
+            android:textColor="@color/accent"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tvDisplayMonitor"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:background="@color/card_dark"
+            android:fontFamily="monospace"
+            android:padding="12dp"
+            android:text="Частота и FPS появятся здесь"
+            android:textColor="@color/text_main"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/btnBoostRefresh"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="Попробовать поднять Гц экрана" />
+
         <!-- Icon / UI scale section -->
         <TextView
             android:layout_width="wrap_content"
