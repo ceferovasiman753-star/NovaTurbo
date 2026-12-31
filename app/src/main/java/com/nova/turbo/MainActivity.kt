@@ -84,17 +84,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        /** Plain (non-root) shell exec, for read-only world-readable paths. */
-        fun execPlain(cmd: String): String {
-            return try {
-                val process = ProcessBuilder("sh", "-c", cmd).redirectErrorStream(true).start()
-                val out = process.inputStream.bufferedReader().readText()
-                process.waitFor()
-                out.trim()
-            } catch (e: Exception) {
-                ""
-            }
-        }
+        /**
+         * Root-чтение (большинство sysfs-узлов для cpufreq/kgsl недоступны
+         * обычному приложению без root даже на чтение, а wm/settings вообще
+         * требуют root или shell-контекст — поэтому читаем тоже через su).
+         */
+        fun read(cmd: String): String = exec(cmd).second
     }
 
     private fun checkRoot() {
@@ -165,7 +160,7 @@ class MainActivity : AppCompatActivity() {
                     var core = 0
                     while (core < 16) {
                         val path = "/sys/devices/system/cpu/cpu$core/cpufreq/scaling_cur_freq"
-                        val freq = RootShell.execPlain("cat $path 2>/dev/null")
+                        val freq = RootShell.read("cat $path 2>/dev/null")
                         if (freq.isBlank()) {
                             if (core == 0) continue else break
                         }
@@ -173,7 +168,7 @@ class MainActivity : AppCompatActivity() {
                         sb.append("CPU$core: ${mhz} MHz\n")
                         core++
                     }
-                    val temp = RootShell.execPlain(
+                    val temp = RootShell.read(
                         "for z in /sys/class/thermal/thermal_zone*/temp; do cat \$z 2>/dev/null; done | sort -n | tail -1"
                     ).toLongOrNull()
                     if (temp != null) {
@@ -208,7 +203,7 @@ class MainActivity : AppCompatActivity() {
             )
             var found = false
             for (p in paths) {
-                val raw = RootShell.execPlain("cat $p 2>/dev/null")
+                val raw = RootShell.read("cat $p 2>/dev/null")
                 if (raw.isBlank()) continue
                 found = true
                 val mhz = raw.trim().split(Regex("\\s+"))
@@ -236,12 +231,37 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- GPU (Adreno) ----------
 
-    private val gpuDevfreqPath = "/sys/class/kgsl/kgsl-3d0/devfreq"
+    private var gpuDevfreqPath = "/sys/class/kgsl/kgsl-3d0/devfreq"
+    private var gpuPathResolved = false
+
+    /**
+     * Стандартный путь kgsl-3d0 есть почти всегда, но на некоторых сборках
+     * его не видно по старому пути — тогда ищем реальный devfreq-каталог
+     * с "kgsl" в пути прямо в файловой системе, один раз, и запоминаем.
+     */
+    private fun resolveGpuPath(): Boolean {
+        if (gpuPathResolved) return RootShell.read("[ -d $gpuDevfreqPath ] && echo yes").contains("yes")
+        val exists = RootShell.read("[ -d $gpuDevfreqPath ] && echo yes").contains("yes")
+        if (!exists) {
+            val found = RootShell.read(
+                "find /sys -maxdepth 8 -ipath '*kgsl*devfreq' -type d 2>/dev/null | head -n1"
+            ).trim()
+            if (found.isNotBlank()) gpuDevfreqPath = found
+        }
+        gpuPathResolved = true
+        return RootShell.read("[ -d $gpuDevfreqPath ] && echo yes").contains("yes")
+    }
 
     private fun boostGpu() {
         log("Проверяю доступные частоты GPU и снимаю ограничение...")
         Thread {
-            val avail = RootShell.execPlain("cat $gpuDevfreqPath/available_frequencies 2>/dev/null")
+            if (!resolveGpuPath()) {
+                log("Каталог devfreq для GPU не найден на этом кернеле ни по " +
+                    "стандартному, ни по альтернативным путям — буст через devfreq " +
+                    "здесь невозможен.")
+                return@Thread
+            }
+            val avail = RootShell.read("cat $gpuDevfreqPath/available_frequencies 2>/dev/null")
             if (avail.isBlank()) {
                 log("Не нашёл $gpuDevfreqPath/available_frequencies — на этом кернеле " +
                     "интерфейс GPU devfreq может называться иначе, буст невозможен " +
@@ -271,8 +291,12 @@ class MainActivity : AppCompatActivity() {
     private fun restoreGpu() {
         log("Возвращаю штатный governor GPU...")
         Thread {
+            if (!resolveGpuPath()) {
+                log("Каталог devfreq для GPU не найден.")
+                return@Thread
+            }
             // Снимаем жёсткую фиксацию min_freq, возвращаем динамический governor.
-            val minAvail = RootShell.execPlain("cat $gpuDevfreqPath/available_frequencies 2>/dev/null")
+            val minAvail = RootShell.read("cat $gpuDevfreqPath/available_frequencies 2>/dev/null")
                 .trim().split(Regex("\\s+")).mapNotNull { it.toLongOrNull() }.minOrNull()
             if (minAvail != null) {
                 RootShell.exec("echo $minAvail > $gpuDevfreqPath/min_freq 2>/dev/null")
@@ -292,8 +316,9 @@ class MainActivity : AppCompatActivity() {
             override fun run() {
                 if (!monitoring) return
                 Thread {
-                    val curHz = RootShell.execPlain("cat $gpuDevfreqPath/cur_freq 2>/dev/null").toLongOrNull()
-                    val busy = RootShell.execPlain("cat /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage 2>/dev/null")
+                    resolveGpuPath()
+                    val curHz = RootShell.read("cat $gpuDevfreqPath/cur_freq 2>/dev/null").toLongOrNull()
+                    val busy = RootShell.read("cat /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage 2>/dev/null")
                     val sb = StringBuilder()
                     if (curHz != null) {
                         sb.append("GPU: ${curHz / 1_000_000} МГц\n")
@@ -315,14 +340,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshDensity() {
         Thread {
-            val out = RootShell.execPlain("wm density")
+            val out = RootShell.read("wm density")
             runOnUiThread { tvDensity.text = "Текущая плотность: ${if (out.isBlank()) "неизвестно" else out}" }
         }.start()
     }
 
     private fun changeDensity(factor: Double) {
         Thread {
-            val current = RootShell.execPlain("wm density")
+            val current = RootShell.read("wm density")
             val regex = Regex("(\\d+)")
             val match = regex.find(current)
             val base = match?.value?.toIntOrNull()
